@@ -1,0 +1,402 @@
+// Prisma schema for NOX Guard backend
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Platform roles. Enforced on the backend for every protected request.
+enum Role {
+  SUPER_ADMIN
+  SALESPERSON
+  CUSTOMER
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+/// Lifecycle of a customer/device registration. Phase 2 creates SUBMITTED
+/// records; SMS/OTP activation (Phase 3) advances them.
+enum RegistrationStatus {
+  DRAFT
+  SUBMITTED
+  UNDER_REVIEW
+  WAITING_FOR_ACTIVATION
+  SMS_SENT
+  ACTIVATED
+  REJECTED
+  EXPIRED
+  REVOKED
+}
+
+enum DeviceIdentifierType {
+  IMEI
+  SERIAL
+}
+
+/// Lifecycle of the one activation record attached to a registration.
+/// READY does NOT mean the device is protected; only an OTP-verified claim
+/// moves the registration to ACTIVATED.
+enum ActivationStatus {
+  PENDING
+  READY
+  CONSUMED
+  EXPIRED
+  REVOKED
+}
+
+/// Delivery state reported by the SMS provider adapter.
+/// ACCEPTED means the provider accepted the API request — not confirmed delivery.
+/// DELIVERED means a delivery receipt was received from the provider webhook.
+enum SmsDeliveryStatus {
+  QUEUED
+  SUBMITTED
+  ACCEPTED
+  SENT
+  DELIVERED
+  FAILED
+  RETRYING
+  EXPIRED
+  REVOKED
+}
+
+model User {
+  id           String        @id @default(uuid())
+  email        String        @unique
+  passwordHash String
+  name         String?
+  role         Role          @default(CUSTOMER)
+  status       AccountStatus @default(ACTIVE)
+
+  /// Unique, non-guessable identifier issued to salespersons by a super admin.
+  salespersonId String? @unique
+  phone         String?
+  shopName      String?
+
+  lastLoginAt         DateTime?
+  failedLoginAttempts Int       @default(0)
+  lockedUntil         DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  auditLogs       AuditLog[]             @relation("AuditActor")
+  customerDevices DeviceRegistration[]   @relation("CustomerDevices")
+  registrations   CustomerRegistration[] @relation("SalespersonRegistrations")
+
+  approvedRegistrations CustomerRegistration[] @relation("RegistrationApprovals")
+  claimedRegistrations  CustomerRegistration[] @relation("CustomerClaims")
+
+  consumedActivations   Activation[]         @relation("ActivationConsumer")
+  issuedActivations     Activation[]         @relation("ActivationIssuer")
+  activationSettingsSet ActivationSettings[] @relation("ActivationSettingsUpdater")
+
+  @@index([email])
+  @@index([role])
+  @@index([status])
+}
+
+model DeviceRegistration {
+  id                      String  @id @default(uuid())
+  deviceId                String  @unique
+  deviceModel             String
+  deviceManufacturer      String
+  osVersion               String
+  sdkVersion              Int
+  protectionEnabled       Boolean @default(false)
+  failedAttemptThreshold  Int     @default(3)
+  cameraEvidenceEnabled   Boolean @default(true)
+  locationEvidenceEnabled Boolean @default(true)
+  cloudBackupEnabled      Boolean @default(false)
+  alarmEnabled            Boolean @default(false)
+
+  /// Optional link to the customer who owns/claimed this device.
+  customerId String?
+  customer   User?   @relation("CustomerDevices", fields: [customerId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  securityEvents SecurityEvent[]
+
+  customerRegistration CustomerRegistration?
+
+  @@index([deviceId])
+  @@index([customerId])
+}
+
+model SecurityEvent {
+  id                String    @id @default(uuid())
+  type              String
+  timestamp         DateTime  @default(now())
+  deviceId          String
+  photoCaptured     Boolean   @default(false)
+  photoPath         String?
+  locationCaptured  Boolean   @default(false)
+  latitude          Float?
+  longitude         Float?
+  accuracy          Float?
+  locationTimestamp DateTime?
+  emailSent         Boolean   @default(false)
+  emailDeliveryId   String?
+  backedUp          Boolean   @default(false)
+  deleted           Boolean   @default(false)
+  createdAt         DateTime  @default(now())
+
+  device          DeviceRegistration @relation(fields: [deviceId], references: [deviceId], onDelete: Cascade)
+  emailDeliveries EmailDelivery[]
+  evidenceAssets  EvidenceAsset[]
+
+  @@index([type])
+  @@index([timestamp])
+  @@index([deviceId])
+  @@index([deleted])
+}
+
+model EmailRecipient {
+  id                    String    @id @default(uuid())
+  email                 String    @unique
+  verified              Boolean   @default(false)
+  verificationToken     String?
+  verificationExpiresAt DateTime?
+  alertsEnabled         Boolean   @default(true)
+  includePhoto          Boolean   @default(true)
+  includeLocation       Boolean   @default(true)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  emailDeliveries EmailDelivery[]
+
+  @@index([email])
+}
+
+model EmailDelivery {
+  id                String    @id @default(uuid())
+  eventId           String
+  recipientEmail    String
+  status            String    @default("pending")
+  providerMessageId String?
+  errorMessage      String?
+  retryCount        Int       @default(0)
+  sentAt            DateTime?
+  deliveredAt       DateTime?
+  createdAt         DateTime  @default(now())
+
+  event     SecurityEvent  @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  recipient EmailRecipient @relation(fields: [recipientEmail], references: [email], onDelete: Cascade)
+
+  @@index([eventId])
+  @@index([status])
+  @@index([recipientEmail])
+}
+
+model EvidenceAsset {
+  id        String   @id @default(uuid())
+  eventId   String
+  type      String
+  localPath String
+  cloudKey  String?
+  cloudUrl  String?
+  encrypted Boolean  @default(false)
+  size      Int
+  mimeType  String
+  createdAt DateTime @default(now())
+  deleted   Boolean  @default(false)
+
+  event SecurityEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId])
+  @@index([deleted])
+}
+
+/// A salesperson-created customer + device registration.
+///
+/// The raw IMEI/serial number is never stored or returned: only a keyed hash
+/// (for duplicate detection) and the last four characters (for display) are
+/// persisted. `salespersonId` records who created the registration; ownership
+/// checks always use the authenticated token, never a request body field.
+model CustomerRegistration {
+  id        String             @id @default(uuid())
+  reference String             @unique
+  status    RegistrationStatus @default(SUBMITTED)
+
+  salespersonId String
+  salesperson   User   @relation("SalespersonRegistrations", fields: [salespersonId], references: [id], onDelete: Restrict)
+
+  customerName    String
+  customerPhone   String
+  customerEmail   String?
+  customerAddress String?
+
+  deviceManufacturer String
+  deviceModel        String
+  deviceOsVersion    String?
+
+  identifierType DeviceIdentifierType
+
+  /// HMAC-SHA256 of the normalized IMEI. Unique when present.
+  imeiHash  String? @unique
+  imeiLast4 String?
+
+  /// HMAC-SHA256 of the normalized serial number. Unique when present.
+  serialHash  String? @unique
+  serialLast4 String?
+
+  consentAccepted     Boolean  @default(false)
+  consentVersion      String
+  consentAcceptedAt   DateTime
+  consentTextSnapshot String?
+
+  /// Phase 3 activation state.
+  approvedAt            DateTime?
+  approvedById          String?
+  approvedBy            User?     @relation("RegistrationApprovals", fields: [approvedById], references: [id], onDelete: SetNull)
+  activationScheduledAt DateTime?
+  activatedAt           DateTime?
+  claimedByUserId       String?
+  claimedBy             User?     @relation("CustomerClaims", fields: [claimedByUserId], references: [id], onDelete: SetNull)
+
+  /// Device row created when the customer successfully claims the registration.
+  deviceRegistrationId String?             @unique
+  deviceRegistration   DeviceRegistration? @relation(fields: [deviceRegistrationId], references: [id], onDelete: SetNull)
+
+  activation Activation?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([salespersonId])
+  @@index([status])
+  @@index([createdAt])
+  @@index([activationScheduledAt])
+}
+
+/// One activation attempt per registration. Reissuing replaces the activation
+/// ID hash on this row, which invalidates the previous ID without storing it.
+model Activation {
+  id             String               @id @default(uuid())
+  registrationId String               @unique
+  registration   CustomerRegistration @relation(fields: [registrationId], references: [id], onDelete: Cascade)
+
+  /// HMAC-SHA256 of the normalized, human-entered activation ID.
+  activationIdHash  String @unique
+  activationIdLast4 String
+
+  status    ActivationStatus @default(READY)
+  expiresAt DateTime
+
+  consumedAt       DateTime?
+  consumedByUserId String?
+  consumedBy       User?     @relation("ActivationConsumer", fields: [consumedByUserId], references: [id], onDelete: SetNull)
+
+  revokedAt     DateTime?
+  revokedReason String?
+
+  issuedById String?
+  issuedBy   User?   @relation("ActivationIssuer", fields: [issuedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  challenges ActivationChallenge[]
+  deliveries SmsDelivery[]
+
+  @@index([status])
+  @@index([expiresAt])
+}
+
+/// A single OTP challenge. The OTP is stored only as a keyed hash and is
+/// verified at most `maxAttempts` times.
+/// `verifiedAt` is set when OTP verification succeeds but activation is not
+/// yet completed (awaiting customer password). `consumedAt` is set when
+/// activation is completed.
+model ActivationChallenge {
+  id           String     @id @default(uuid())
+  activationId String
+  activation   Activation @relation(fields: [activationId], references: [id], onDelete: Cascade)
+
+  otpHash     String
+  expiresAt   DateTime
+  attempts    Int       @default(0)
+  maxAttempts Int       @default(5)
+  consumedAt  DateTime?
+  verifiedAt  DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([activationId])
+  @@index([expiresAt])
+}
+
+/// Outbound SMS record. One row per send attempt series. The raw activation ID
+/// is never stored here; the provider receives it in the message body only.
+model SmsDelivery {
+  id           String     @id @default(uuid())
+  activationId String
+  activation   Activation @relation(fields: [activationId], references: [id], onDelete: Cascade)
+
+  phone             String
+  status            SmsDeliveryStatus @default(QUEUED)
+  provider          String?
+  providerMessageId String?
+  attempts          Int               @default(0)
+  maxAttempts       Int               @default(3)
+  lastError         String?
+  nextAttemptAt     DateTime?
+  queuedAt          DateTime          @default(now())
+  acceptedAt        DateTime?
+  sentAt            DateTime?
+  deliveredAt       DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([activationId])
+  @@index([status, nextAttemptAt])
+}
+
+/// Singleton administrator configuration for the activation workflow.
+model ActivationSettings {
+  id String @id @default("default")
+
+  /// Delay between approval and automatic activation-ID issuance.
+  delayMinutes         Int @default(240)
+  activationTtlMinutes Int @default(1440)
+  otpTtlMinutes        Int @default(10)
+  maxOtpAttempts       Int @default(5)
+  maxSmsAttempts       Int @default(3)
+
+  /// When true, the workers and manual issue/resend actions are paused.
+  paused Boolean @default(false)
+
+  updatedById String?
+  updatedBy   User?   @relation("ActivationSettingsUpdater", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Append-only audit trail for sensitive account and admin actions.
+model AuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  actorRole  String?
+  action     String
+  targetType String?
+  targetId   String?
+  result     String   @default("success")
+  metadata   Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId])
+  @@index([action])
+  @@index([createdAt])
+}
